@@ -14,8 +14,10 @@ body { margin: 0; background: var(--bg); color: var(--text); }
 h1 { margin: 24px 0 8px; } h2 { margin: 4px 0 12px; font-size: 1.2rem; }
 .muted { color: var(--muted); } .small { font-size: .82rem; }
 label { display: block; margin: 10px 0; font-size: .85rem; color: var(--muted); }
-input, textarea { display: block; width: 100%; margin-top: 4px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); color: var(--text); font: inherit; font-size: 1rem; }
+input, textarea, select { display: block; width: 100%; margin-top: 4px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); color: var(--text); font: inherit; font-size: 1rem; }
 textarea { resize: vertical; }
+.hint { margin: -4px 0 10px; font-size: .8rem; color: var(--muted); }
+.section-title { margin: 18px 0 6px; font-size: .95rem; font-weight: 600; color: var(--text); }
 button, .btn { padding: 9px 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); color: var(--text); font: inherit; cursor: pointer; display: inline-block; }
 button.small { padding: 6px 10px; font-size: .82rem; }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }

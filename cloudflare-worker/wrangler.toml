@@ -1,0 +1,20 @@
+name = "linkbox-worker"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+# Create a KV namespace first:
+#   npx wrangler kv namespace create LINKBOX_KV
+# Then replace the placeholder id below with the returned namespace id.
+[[kv_namespaces]]
+binding = "LINKBOX_KV"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+# Optional non-secret environment variables:
+# [vars]
+# ALLOWED_ORIGIN = "https://<username>.github.io"
+# AI_API_URL = "https://api.openai.com/v1"
+# AI_MODEL = "gpt-4o-mini"
+#
+# Set secrets securely with wrangler:
+#   npx wrangler secret put API_SECRET
+#   npx wrangler secret put AI_API_KEY

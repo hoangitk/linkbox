@@ -115,3 +115,7 @@ export async function upload(name, bytes, existingId) {
   })
   return (await res.json()).id
 }
+
+export function createDriveAdapter() {
+  return { id: 'google-drive', listFiles, download, upload }
+}

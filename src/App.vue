@@ -2,15 +2,50 @@
 import { ref, computed, onMounted, shallowRef, reactive } from 'vue'
 import { deriveKey, roomId } from './crypto.js'
 import { openStore, syncNow } from './store.js'
-import { getToken, hasValidToken, signOut } from './drive.js'
-import { extractUrl, fetchMeta, domainOf } from './meta.js'
+import { getToken, hasValidToken, signOut, createDriveAdapter } from './drive.js'
+import { createGistAdapter } from './gist.js'
+import { createWorkerAdapter } from './workerSync.js'
+import { extractUrl, fetchMeta, canFetchMeta, domainOf } from './meta.js'
 
 const S = 'lb-settings'
-const settings = reactive(JSON.parse(localStorage.getItem(S) || '{}'))
+
+function loadSettings() {
+  const raw = JSON.parse(localStorage.getItem(S) || '{}')
+  if (raw.code) {
+    if (!raw.syncProvider) raw.syncProvider = raw.clientId ? 'google-drive' : 'none'
+    if (!raw.metaProvider) raw.metaProvider = raw.metaEndpoint ? 'apps-script' : 'none'
+  }
+  return raw
+}
+
+const settings = reactive(loadSettings())
 const saveSettings = () => localStorage.setItem(S, JSON.stringify(settings))
 
+const SYNC_LABELS = {
+  'github-gist': 'GitHub Gist',
+  'cloudflare-worker': 'Cloudflare Worker',
+  'google-drive': 'Google Drive',
+  none: 'Chỉ trên máy'
+}
+
 const view = ref(settings.code ? 'loading' : 'setup')
-const setupForm = reactive({ code: '', clientId: settings.clientId || '', metaEndpoint: settings.metaEndpoint || '', metaSecret: settings.metaSecret || '' })
+const setupForm = reactive({
+  code: '',
+  syncProvider: settings.syncProvider || 'github-gist',
+  metaProvider: settings.metaProvider || 'microlink',
+  // GitHub Gist
+  githubToken: settings.githubToken || '',
+  gistId: settings.gistId || '',
+  // Cloudflare Worker
+  workerUrl: settings.workerUrl || '',
+  workerSecret: settings.workerSecret || '',
+  metaWorkerUrl: settings.metaWorkerUrl || '',
+  metaWorkerSecret: settings.metaWorkerSecret || '',
+  // Google Drive + Apps Script
+  clientId: settings.clientId || '',
+  metaEndpoint: settings.metaEndpoint || '',
+  metaSecret: settings.metaSecret || ''
+})
 
 let store = null
 let key = null
@@ -24,6 +59,8 @@ const loggedIn = ref(hasValidToken())
 
 const editing = ref(null) // bookmark object being edited, or null
 const fetchingMeta = ref(false)
+
+const metaEnabled = computed(() => canFetchMeta(settings))
 
 // ---------- init ----------
 async function start() {
@@ -48,59 +85,133 @@ onMounted(() => {
   })
 })
 
+function collectProviderSettings() {
+  return {
+    syncProvider: setupForm.syncProvider,
+    metaProvider: setupForm.metaProvider,
+    githubToken: setupForm.githubToken.trim(),
+    gistId: setupForm.gistId.trim(),
+    workerUrl: setupForm.workerUrl.trim().replace(/\/+$/, ''),
+    workerSecret: setupForm.workerSecret.trim(),
+    metaWorkerUrl: setupForm.metaWorkerUrl.trim().replace(/\/+$/, ''),
+    metaWorkerSecret: setupForm.metaWorkerSecret.trim(),
+    clientId: setupForm.clientId.trim(),
+    metaEndpoint: setupForm.metaEndpoint.trim(),
+    metaSecret: setupForm.metaSecret.trim()
+  }
+}
+
 async function finishSetup() {
   if (setupForm.code.trim().length < 8) {
     alert('Shared-code nên dài ít nhất 8 ký tự (càng dài càng an toàn).')
     return
   }
-  Object.assign(settings, {
-    code: setupForm.code.trim(),
-    clientId: setupForm.clientId.trim(),
-    metaEndpoint: setupForm.metaEndpoint.trim(),
-    metaSecret: setupForm.metaSecret.trim()
-  })
+  Object.assign(settings, { code: setupForm.code.trim() }, collectProviderSettings())
   saveSettings()
   view.value = 'loading'
   await start()
 }
 
 function openSettings() {
-  Object.assign(setupForm, { code: '', clientId: settings.clientId || '', metaEndpoint: settings.metaEndpoint || '', metaSecret: settings.metaSecret || '' })
+  Object.assign(setupForm, {
+    code: '',
+    syncProvider: settings.syncProvider || 'none',
+    metaProvider: settings.metaProvider || 'none',
+    githubToken: settings.githubToken || '',
+    gistId: settings.gistId || '',
+    workerUrl: settings.workerUrl || '',
+    workerSecret: settings.workerSecret || '',
+    metaWorkerUrl: settings.metaWorkerUrl || '',
+    metaWorkerSecret: settings.metaWorkerSecret || '',
+    clientId: settings.clientId || '',
+    metaEndpoint: settings.metaEndpoint || '',
+    metaSecret: settings.metaSecret || ''
+  })
   view.value = 'settings'
 }
 
 function saveOtherSettings() {
-  Object.assign(settings, {
-    clientId: setupForm.clientId.trim(),
-    metaEndpoint: setupForm.metaEndpoint.trim(),
-    metaSecret: setupForm.metaSecret.trim()
-  })
+  Object.assign(settings, collectProviderSettings())
   saveSettings()
   view.value = 'list'
+  trySync(false)
 }
 
 function resetDevice() {
-  if (!confirm('Xóa shared-code và cài đặt trên máy này? Dữ liệu trên Drive vẫn còn.')) return
+  if (!confirm('Xóa shared-code và cài đặt trên máy này? Dữ liệu đã đồng bộ vẫn còn.')) return
   signOut()
   localStorage.removeItem(S)
   location.reload()
 }
 
 // ---------- sync ----------
+function buildSyncAdapter() {
+  const provider = settings.syncProvider || 'none'
+  if (provider === 'google-drive') {
+    return createDriveAdapter()
+  }
+  if (provider === 'github-gist') {
+    return createGistAdapter({
+      token: settings.githubToken,
+      gistId: settings.gistId,
+      room,
+      onGistId: id => {
+        settings.gistId = id
+        saveSettings()
+      }
+    })
+  }
+  if (provider === 'cloudflare-worker') {
+    return createWorkerAdapter({
+      url: settings.workerUrl,
+      secret: settings.workerSecret
+    })
+  }
+  return null
+}
+
 async function trySync(interactive) {
-  if (!settings.clientId) { status.value = 'Chưa nhập Google Client ID (vào Cài đặt)'; return }
+  const provider = settings.syncProvider || 'none'
+  if (provider === 'none') {
+    status.value = 'Chỉ lưu trên máy (không đồng bộ)'
+    return
+  }
+  if (provider === 'google-drive' && !settings.clientId) {
+    status.value = 'Chưa nhập Google Client ID (vào Cài đặt)'
+    return
+  }
+  if (provider === 'github-gist' && !settings.githubToken) {
+    status.value = 'Chưa nhập GitHub Token (vào Cài đặt)'
+    return
+  }
+  if (provider === 'cloudflare-worker' && !settings.workerUrl) {
+    status.value = 'Chưa nhập Cloudflare Worker URL (vào Cài đặt)'
+    return
+  }
   if (syncing.value) return
+
   try {
-    if (interactive) await getToken(settings.clientId, true)
-    if (!hasValidToken()) { loggedIn.value = false; status.value = 'Cần kết nối Google để đồng bộ'; return }
-    loggedIn.value = true
+    if (provider === 'google-drive') {
+      if (interactive) await getToken(settings.clientId, true)
+      if (!hasValidToken()) {
+        loggedIn.value = false
+        status.value = 'Cần kết nối Google để đồng bộ'
+        return
+      }
+      loggedIn.value = true
+    }
     syncing.value = true
-    status.value = 'Đang đồng bộ…'
-    const r = await syncNow({ doc: store.doc, key, room })
-    status.value = `Đã đồng bộ ${new Date().toLocaleTimeString('vi-VN')} · ${r.devices} thiết bị`
+    status.value = `Đang đồng bộ (${SYNC_LABELS[provider] || provider})…`
+    const adapter = buildSyncAdapter()
+    const r = await syncNow({ doc: store.doc, key, room, adapter })
+    status.value = `Đã đồng bộ ${new Date().toLocaleTimeString('vi-VN')} · ${r.devices} thiết bị (${SYNC_LABELS[provider] || provider})`
   } catch (e) {
-    if (e.message === 'NEED_LOGIN') { loggedIn.value = false; status.value = 'Phiên Google hết hạn — bấm Kết nối' }
-    else status.value = 'Lỗi đồng bộ: ' + e.message
+    if (e.message === 'NEED_LOGIN') {
+      loggedIn.value = false
+      status.value = 'Phiên Google hết hạn — bấm Kết nối'
+    } else {
+      status.value = 'Lỗi đồng bộ: ' + e.message
+    }
   } finally {
     syncing.value = false
   }
@@ -134,10 +245,10 @@ function editBookmark(b) {
 
 async function autoMeta() {
   const e = editing.value
-  if (!e?.url || !settings.metaEndpoint) return
+  if (!e?.url || !canFetchMeta(settings)) return
   fetchingMeta.value = true
   try {
-    const m = await fetchMeta(e.url, settings.metaEndpoint, settings.metaSecret)
+    const m = await fetchMeta(e.url, settings)
     if (editing.value !== e) return
     if (!e.title && m.title) e.title = m.title
     if (!e.description) e.description = m.summary || m.description || m.excerpt || ''
@@ -220,11 +331,58 @@ function importJson(ev) {
   <!-- Setup -->
   <main v-if="view === 'setup'" class="wrap narrow">
     <h1>Linkbox</h1>
-    <p class="muted">Nhập cùng một <b>shared-code</b> trên mọi thiết bị. Mã này vừa xác định kho dữ liệu, vừa là khóa mã hóa — mất mã là không đọc lại được dữ liệu trên Drive.</p>
+    <p class="muted">Nhập cùng một <b>shared-code</b> trên mọi thiết bị. Mã này vừa xác định kho dữ liệu, vừa là khóa mã hóa đầu-cuối — mất mã là không giải mã lại được dữ liệu đã đồng bộ.</p>
     <label>Shared-code<input v-model="setupForm.code" type="password" autocomplete="off" placeholder="ví dụ: một câu dài dễ nhớ" /></label>
-    <label>Google OAuth Client ID<input v-model="setupForm.clientId" placeholder="xxxx.apps.googleusercontent.com" /></label>
-    <label>Apps Script URL (tùy chọn)<input v-model="setupForm.metaEndpoint" placeholder="https://script.google.com/macros/s/…/exec" /></label>
-    <label>Apps Script secret (tùy chọn)<input v-model="setupForm.metaSecret" /></label>
+
+    <div class="section-title">Đồng bộ dữ liệu</div>
+    <label>Nhà cung cấp đồng bộ
+      <select v-model="setupForm.syncProvider">
+        <option value="github-gist">GitHub Gist (Private)</option>
+        <option value="cloudflare-worker">Cloudflare Worker + KV</option>
+        <option value="google-drive">Google Drive (appData)</option>
+        <option value="none">Không đồng bộ (chỉ lưu trên máy)</option>
+      </select>
+    </label>
+
+    <template v-if="setupForm.syncProvider === 'github-gist'">
+      <label>GitHub Personal Access Token (quyền gist)<input v-model="setupForm.githubToken" type="password" autocomplete="off" placeholder="ghp_… hoặc github_pat_…" /></label>
+      <label>Gist ID (tùy chọn)<input v-model="setupForm.gistId" placeholder="Để trống để tự tìm hoặc tạo Gist riêng tư mới" /></label>
+    </template>
+
+    <template v-else-if="setupForm.syncProvider === 'cloudflare-worker'">
+      <label>Cloudflare Worker URL<input v-model="setupForm.workerUrl" type="url" placeholder="https://linkbox-worker.<subdomain>.workers.dev" /></label>
+      <label>Worker Secret<input v-model="setupForm.workerSecret" type="password" autocomplete="off" placeholder="API_SECRET đã cấu hình trên Worker" /></label>
+    </template>
+
+    <template v-else-if="setupForm.syncProvider === 'google-drive'">
+      <label>Google OAuth Client ID<input v-model="setupForm.clientId" placeholder="xxxx.apps.googleusercontent.com" /></label>
+    </template>
+
+    <div class="section-title">Lấy thông tin trang (Metadata)</div>
+    <label>Nguồn metadata
+      <select v-model="setupForm.metaProvider">
+        <option value="microlink">Microlink API (miễn phí, không cần cấu hình)</option>
+        <option value="cloudflare-worker">Cloudflare Worker (/meta)</option>
+        <option value="apps-script">Google Apps Script</option>
+        <option value="none">Tắt</option>
+      </select>
+    </label>
+
+    <p v-if="setupForm.metaProvider === 'microlink'" class="hint">Tự động lấy tiêu đề, mô tả, ảnh qua api.microlink.io (bản miễn phí ~50 lượt/ngày).</p>
+
+    <template v-else-if="setupForm.metaProvider === 'cloudflare-worker'">
+      <p v-if="setupForm.syncProvider === 'cloudflare-worker'" class="hint">Tự động dùng chung Worker URL và Secret đã nhập ở phần Đồng bộ.</p>
+      <template v-else>
+        <label>Cloudflare Worker URL<input v-model="setupForm.metaWorkerUrl" type="url" placeholder="https://linkbox-worker.<subdomain>.workers.dev" /></label>
+        <label>Worker Secret (tùy chọn)<input v-model="setupForm.metaWorkerSecret" type="password" autocomplete="off" /></label>
+      </template>
+    </template>
+
+    <template v-else-if="setupForm.metaProvider === 'apps-script'">
+      <label>Apps Script URL<input v-model="setupForm.metaEndpoint" placeholder="https://script.google.com/macros/s/…/exec" /></label>
+      <label>Apps Script secret (tùy chọn)<input v-model="setupForm.metaSecret" type="password" autocomplete="off" /></label>
+    </template>
+
     <button class="primary" @click="finishSetup">Bắt đầu</button>
   </main>
 
@@ -233,9 +391,56 @@ function importJson(ev) {
   <!-- Settings -->
   <main v-else-if="view === 'settings'" class="wrap narrow">
     <h2>Cài đặt</h2>
-    <label>Google OAuth Client ID<input v-model="setupForm.clientId" /></label>
-    <label>Apps Script URL<input v-model="setupForm.metaEndpoint" /></label>
-    <label>Apps Script secret<input v-model="setupForm.metaSecret" /></label>
+
+    <div class="section-title">Đồng bộ dữ liệu</div>
+    <label>Nhà cung cấp đồng bộ
+      <select v-model="setupForm.syncProvider">
+        <option value="github-gist">GitHub Gist (Private)</option>
+        <option value="cloudflare-worker">Cloudflare Worker + KV</option>
+        <option value="google-drive">Google Drive (appData)</option>
+        <option value="none">Không đồng bộ (chỉ lưu trên máy)</option>
+      </select>
+    </label>
+
+    <template v-if="setupForm.syncProvider === 'github-gist'">
+      <label>GitHub Personal Access Token (quyền gist)<input v-model="setupForm.githubToken" type="password" autocomplete="off" placeholder="ghp_… hoặc github_pat_…" /></label>
+      <label>Gist ID (tự lưu sau lần đồng bộ đầu)<input v-model="setupForm.gistId" placeholder="Để trống để tự tìm hoặc tạo mới" /></label>
+    </template>
+
+    <template v-else-if="setupForm.syncProvider === 'cloudflare-worker'">
+      <label>Cloudflare Worker URL<input v-model="setupForm.workerUrl" type="url" placeholder="https://linkbox-worker.<subdomain>.workers.dev" /></label>
+      <label>Worker Secret<input v-model="setupForm.workerSecret" type="password" autocomplete="off" /></label>
+    </template>
+
+    <template v-else-if="setupForm.syncProvider === 'google-drive'">
+      <label>Google OAuth Client ID<input v-model="setupForm.clientId" /></label>
+    </template>
+
+    <div class="section-title">Lấy thông tin trang (Metadata)</div>
+    <label>Nguồn metadata
+      <select v-model="setupForm.metaProvider">
+        <option value="microlink">Microlink API (miễn phí, không cần cấu hình)</option>
+        <option value="cloudflare-worker">Cloudflare Worker (/meta)</option>
+        <option value="apps-script">Google Apps Script</option>
+        <option value="none">Tắt</option>
+      </select>
+    </label>
+
+    <p v-if="setupForm.metaProvider === 'microlink'" class="hint">Tự động lấy tiêu đề, mô tả, ảnh qua api.microlink.io (bản miễn phí ~50 lượt/ngày).</p>
+
+    <template v-else-if="setupForm.metaProvider === 'cloudflare-worker'">
+      <p v-if="setupForm.syncProvider === 'cloudflare-worker'" class="hint">Tự động dùng chung Worker URL và Secret ở phần Đồng bộ.</p>
+      <template v-else>
+        <label>Cloudflare Worker URL<input v-model="setupForm.metaWorkerUrl" type="url" placeholder="https://linkbox-worker.<subdomain>.workers.dev" /></label>
+        <label>Worker Secret (tùy chọn)<input v-model="setupForm.metaWorkerSecret" type="password" autocomplete="off" /></label>
+      </template>
+    </template>
+
+    <template v-else-if="setupForm.metaProvider === 'apps-script'">
+      <label>Apps Script URL<input v-model="setupForm.metaEndpoint" /></label>
+      <label>Apps Script secret<input v-model="setupForm.metaSecret" type="password" autocomplete="off" /></label>
+    </template>
+
     <div class="row">
       <button class="primary" @click="saveOtherSettings">Lưu</button>
       <button @click="view = 'list'">Hủy</button>
@@ -260,8 +465,8 @@ function importJson(ev) {
 
     <div class="syncbar">
       <span class="muted small">{{ status }}</span>
-      <button v-if="!loggedIn" class="small" @click="trySync(true)">Kết nối Google</button>
-      <button v-else class="small" :disabled="syncing" @click="trySync(false)">↻</button>
+      <button v-if="settings.syncProvider === 'google-drive' && !loggedIn" class="small" @click="trySync(true)">Kết nối Google</button>
+      <button v-else-if="settings.syncProvider !== 'none'" class="small" :disabled="syncing" @click="trySync(false)">↻</button>
     </div>
 
     <nav v-if="allTags.length" class="tags">
@@ -295,7 +500,7 @@ function importJson(ev) {
       <h2>{{ editing.id ? 'Sửa bookmark' : 'Thêm bookmark' }}</h2>
       <label>URL<input v-model="editing.url" type="url" @change="autoMeta" /></label>
       <div class="row">
-        <button class="small" :disabled="fetchingMeta || !settings.metaEndpoint" @click="autoMeta">
+        <button class="small" :disabled="fetchingMeta || !metaEnabled" @click="autoMeta">
           {{ fetchingMeta ? 'Đang lấy…' : 'Lấy tiêu đề, ảnh, tóm tắt' }}
         </button>
       </div>
